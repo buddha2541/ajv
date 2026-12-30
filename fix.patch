@@ -1,0 +1,201 @@
+diff --git a/docs/json-schema.md b/docs/json-schema.md
+index 0b7659ef..bceb366d 100644
+--- a/docs/json-schema.md
++++ b/docs/json-schema.md
+@@ -344,7 +344,7 @@ _invalid_: `[1, 2, 3, 4]`
+ 
+ ### `uniqueItems`
+ 
+-The value of the keyword should be a boolean. If the keyword value is `true`, the data array to be valid should have unique items.
++The value of the keyword should be a boolean. If the keyword value is `true`, the data array to be valid should have unique items. With the `allErrors` option enabled, Ajv reports one error for each group of duplicate items. The error `params.duplicates` contains the indices of every item in that group. Without `allErrors`, Ajv reports only the first duplicate group.
+ 
+ **Example**
+ 
+diff --git a/lib/vocabularies/validation/uniqueItems.ts b/lib/vocabularies/validation/uniqueItems.ts
+index 862f9cbb..19485dcb 100644
+--- a/lib/vocabularies/validation/uniqueItems.ts
++++ b/lib/vocabularies/validation/uniqueItems.ts
+@@ -7,14 +7,19 @@ import equal from "../../runtime/equal"
+ 
+ export type UniqueItemsError = ErrorObject<
+   "uniqueItems",
+-  {i: number; j: number},
++  {i: number; j: number} | {duplicates: number[]},
+   boolean | {$data: string}
+ >
+ 
+ const error: KeywordErrorDefinition = {
+-  message: ({params: {i, j}}) =>
+-    str`must NOT have duplicate items (items ## ${j} and ${i} are identical)`,
+-  params: ({params: {i, j}}) => _`{i: ${i}, j: ${j}}`,
++  message: ({params}) =>
++    "duplicates" in params
++      ? str`must NOT have duplicate items`
++      : str`must NOT have duplicate items (items ## ${params.j} and ${params.i} are identical)`,
++  params: ({params}) =>
++    "duplicates" in params
++      ? _`{duplicates: ${params.duplicates}}`
++      : _`{i: ${params.i}, j: ${params.j}}`,
+ }
+ 
+ const def: CodeKeywordDefinition = {
+@@ -36,7 +41,69 @@ const def: CodeKeywordDefinition = {
+       const j = gen.let("j")
+       cxt.setParams({i, j})
+       gen.assign(valid, true)
+-      gen.if(_`${i} > 1`, () => (canOptimize() ? loopN : loopN2)(i, j))
++      gen.if(_`${i} > 1`, () => {
++        if (it.allErrors) {
++          if (canOptimize()) loopAllScalar(i)
++          else loopAll(i, j)
++        } else {
++          const loop = canOptimize() ? loopN : loopN2
++          loop(i, j)
++        }
++      })
++    }
++
++    function loopAllScalar(i: Name): void {
++      const item = gen.name("item")
++      const wrongType = checkDataTypes(itemTypes, item, it.opts.strictNumbers, DataType.Wrong)
++      const indices = gen.const("indices", itemTypes.includes("string") ? emptyObj(gen) : _`{}`)
++      gen.for(_`;${i}--;`, () => {
++        gen.let(item, _`${data}[${i}]`)
++        gen.if(wrongType, _`continue`)
++        if (itemTypes.length > 1) gen.if(_`typeof ${item} == "string"`, _`${item} += "_"`)
++        gen.if(
++          _`Array.isArray(${indices}[${item}])`,
++          () => gen.code(_`${indices}[${item}].push(${i})`),
++          () => gen.assign(_`${indices}[${item}]`, _`[${i}]`)
++        )
++      })
++      const groups = gen.const(
++        "groups",
++        _`Object.values(${indices}).sort((a, b) => b[b.length - 1] - a[a.length - 1])`
++      )
++      gen.forOf("duplicates", groups, (duplicates) =>
++        gen.if(_`${duplicates}.length > 1`, () => {
++          gen.code(_`${duplicates}.reverse()`)
++          cxt.setParams({duplicates})
++          cxt.error()
++          gen.assign(valid, false)
++        })
++      )
++    }
++
++    function loopAll(i: Name, j: Name): void {
++      const eql = useFunc(gen, equal)
++      const outer = gen.name("outer")
++      const processed = gen.const("processed", _`[]`)
++      const duplicates = gen.let("duplicates")
++      cxt.setParams({duplicates})
++      gen.label(outer).for(_`;${i}--;`, () =>
++        gen.if(_`${processed}[${i}]`, _`continue`, () => {
++          gen.assign(duplicates, _`[]`)
++          gen.for(_`${j} = ${i}; ${j}--;`, () =>
++            gen.if(_`${eql}(${data}[${i}], ${data}[${j}])`, () => {
++              gen.code(_`${duplicates}.push(${j})`)
++              gen.code(_`${processed}[${j}] = true`)
++            })
++          )
++          gen.if(_`${duplicates}.length`, () => {
++            gen.code(_`${duplicates}.unshift(${i})`)
++            gen.code(_`${duplicates}.reverse()`)
++            gen.code(_`${processed}[${i}] = true`)
++            cxt.error()
++            gen.assign(valid, false)
++          })
++        })
++      )
+     }
+ 
+     function canOptimize(): boolean {
+diff --git a/spec/errors.spec.ts b/spec/errors.spec.ts
+index 5f075845..e23d6a61 100644
+--- a/spec/errors.spec.ts
++++ b/spec/errors.spec.ts
+@@ -978,8 +978,10 @@ describe("Validation errors", () => {
+           "uniqueItems",
+           "#/uniqueItems",
+           "",
+-          "must NOT have duplicate items (items ## 2 and 1 are identical)",
+-          {i: 1, j: 2}
++          _ajv.opts.allErrors
++            ? "must NOT have duplicate items"
++            : "must NOT have duplicate items (items ## 2 and 1 are identical)",
++          _ajv.opts.allErrors ? {duplicates: [1, 2]} : {i: 1, j: 2}
+         )
+ 
+         const expectedErrors = _ajv.opts.allErrors ? 2 : 1
+diff --git a/spec/issues/prototype_named_keys.spec.ts b/spec/issues/prototype_named_keys.spec.ts
+index 898bab49..e713621c 100644
+--- a/spec/issues/prototype_named_keys.spec.ts
++++ b/spec/issues/prototype_named_keys.spec.ts
+@@ -218,7 +218,12 @@ describe("data keys named like Object.prototype members", function () {
+       for (const validate of compile({type: "array", items: {type: "string"}, uniqueItems: true})) {
+         for (const name of names) {
+           assert.strictEqual(validate([name, name]), false, name)
+-          assert.deepStrictEqual(validate.errors?.[0].params, {i: 0, j: 1}, name)
++          const params = validate.errors?.[0].params
++          assert.deepStrictEqual(
++            params,
++            params && "duplicates" in params ? {duplicates: [0, 1]} : {i: 0, j: 1},
++            name
++          )
+           assert.strictEqual(validate([name, "x"]), true, name)
+         }
+       }
+@@ -229,7 +234,12 @@ describe("data keys named like Object.prototype members", function () {
+       for (const validate of compile(schema)) {
+         for (const item of [...names, ...names.map((name) => name.slice(0, -1))]) {
+           assert.strictEqual(validate([item, item]), false, item)
+-          assert.deepStrictEqual(validate.errors?.[0].params, {i: 0, j: 1}, item)
++          const params = validate.errors?.[0].params
++          assert.deepStrictEqual(
++            params,
++            params && "duplicates" in params ? {duplicates: [0, 1]} : {i: 0, j: 1},
++            item
++          )
+           assert.strictEqual(validate([item, 1]), true, item)
+         }
+       }
+diff --git a/spec/options/uniqueItems.spec.ts b/spec/options/uniqueItems.spec.ts
+new file mode 100644
+index 00000000..92d1ee96
+--- /dev/null
++++ b/spec/options/uniqueItems.spec.ts
+@@ -0,0 +1,34 @@
++import _Ajv from "../ajv"
++import chai from "../chai"
++chai.should()
++
++describe("uniqueItems errors", () => {
++  it("should report all indices once for each duplicate scalar group with allErrors", () => {
++    const ajv = new _Ajv({allErrors: true})
++    const validate = ajv.compile({type: "array", items: {type: "number"}, uniqueItems: true})
++
++    validate([1, 1, 2, 3, 3, 3]).should.equal(false)
++    validate.errors
++      ?.map((error) => error.params)
++      .should.deep.equal([{duplicates: [3, 4, 5]}, {duplicates: [0, 1]}])
++  })
++
++  it("should group deeply equal items in untyped arrays", () => {
++    const ajv = new _Ajv({allErrors: true})
++    const validate = ajv.compile({type: "array", uniqueItems: true})
++
++    validate([{a: 1}, {b: 2}, {a: 1}, {b: 2}, {a: 1}]).should.equal(false)
++    validate.errors
++      ?.map((error) => error.params)
++      .should.deep.equal([{duplicates: [0, 2, 4]}, {duplicates: [1, 3]}])
++  })
++
++  it("should preserve first-duplicate behavior without allErrors", () => {
++    const ajv = new _Ajv()
++    const validate = ajv.compile({type: "array", uniqueItems: true})
++
++    validate([1, 1, 2, 2]).should.equal(false)
++    validate.errors?.should.have.length(1)
++    validate.errors?.[0].params.should.deep.equal({i: 3, j: 2})
++  })
++})
